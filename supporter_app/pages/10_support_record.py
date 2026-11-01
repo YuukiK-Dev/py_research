@@ -2085,7 +2085,8 @@ if st.session_state["current_screen"] == "home":
             st.rerun()
 
         st.caption(
-            "自分で振り返るための記録です。 \n\n"
+            "自分で振り返るための記録を保存します。"
+            "ここで保存した記録は、他の利用者には共有されません。 \n\n"
             "AIヒントを使いたい場合は「今すぐヒント」を選択してください。"
         )
 
@@ -2100,7 +2101,8 @@ if st.session_state["current_screen"] == "home":
         st.rerun()
 
     st.caption(
-        "他の利用者の参考になる支援記録を共有します。 \n\n"
+        "他の利用者に共有したい支援記録はこちらから登録してください。"
+        "共有するかどうかは保存時に選べます。 \n\n"
         "この画面では、対応を考えるためのAIからのヒントは使用しません。"
     )
 
@@ -2123,6 +2125,9 @@ if st.session_state["current_screen"] == "home":
         st.session_state["current_screen"] = "share_search"
         st.rerun()
 
+    st.caption(
+        "他の利用者が共有に同意した支援記録を検索・閲覧できます。"
+    )
     # 2段目のボタン
     col_history, col_summary = st.columns(2)
 
