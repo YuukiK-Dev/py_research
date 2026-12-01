@@ -2498,13 +2498,38 @@ if st.session_state["current_screen"] == "hint":
                         ):
                             st.session_state["past_log_view"] = "failure"
 
-                        past_log = conn.read(worksheet="staff_log", ttl=0)
+                        # 試用段階ではテスト用の記録シートを参照する
+                        past_log = conn.read(worksheet="staff_log_test", ttl=0)
                         past_log = pd.DataFrame(past_log)
 
                         past_log["participant_id"] = past_log["participant_id"].astype(str).str.strip()
                         past_log["seen_status"] = past_log["seen_status"].astype(str).str.strip()
                         past_log["support_category"] = past_log["support_category"].astype(str).str.strip()
                         past_log["is_success"] = past_log["is_success"].astype(str).str.strip()
+
+                        # 支援対象者IDを比較できる文字列にそろえる
+                        past_log["service_user_id"] = (
+                            past_log["service_user_id"]
+                            .fillna("")
+                            .astype(str)
+                            .str.strip()
+                        )
+
+                        # ログイン職員が閲覧できる支援対象者IDを取得する
+                        hint_allowed_user_ids = (
+                            my_access_df["service_user_id"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                            .tolist()
+                        )
+
+                        # 閲覧権限のある支援対象者の記録だけを残す
+                        past_log = past_log[
+                            past_log["service_user_id"].isin(hint_allowed_user_ids)
+                        ]
+
+
 
                         past_log = past_log[past_log["participant_id"] == st.session_state["participant_id"]]
                         past_log = past_log[past_log["seen_status"] == status]
