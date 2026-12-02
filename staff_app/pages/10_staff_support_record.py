@@ -896,6 +896,12 @@ if st.session_state["current_screen"] == "history":
         # 保存した記録を1件ずつ表示する
         for _, row in history_log.iterrows():
 
+            # この記録を書いた職員が、現在ログインしている職員か確認する
+            is_my_record = (
+                str(row["participant_id"]).strip()
+                == str(st.session_state["participant_id"]).strip()
+    )
+
             record_title = (
                 f"{row['created_at']} | "
                 f"{row['location']} | "
@@ -907,22 +913,51 @@ if st.session_state["current_screen"] == "history":
                 st.write("支援場面の時期：", row["event_timing"])
 
                 if pd.notna(row["situation_detail"]) and str(row["situation_detail"]).strip() != "":
+
+                    # 保存済みの文章を取り出す
+                    situation_text = str(row["situation_detail"]).strip()
+
+                    # 他職員の記録だけ個人情報をマスキングする
+                    if not is_my_record:
+                        situation_text = mask_direct_identifiers(situation_text)
+                        situation_text = mask_named_entities(situation_text)
+
+                    # 加工後の文章を画面に表示する
                     st.write(
                         "そのとき何が起きたか：",
-                        str(row["situation_detail"]).strip()
+                        situation_text
                     )
 
                 st.write("利用者の状態：", row["seen_status"])
 
-                st.write("対応内容：", row["action"])
+                # 保存済みの対応内容を取り出す
+                action_text = str(row["action"]) if pd.notna(row["action"]) else ""
+
+                # 他職員の記録だけ個人情報をマスキングする
+                if not is_my_record:
+                    action_text = mask_direct_identifiers(action_text)
+                    action_text = mask_named_entities(action_text)
+
+                # 加工後の対応内容を表示する
+                st.write("対応内容：", action_text)
 
                 if pd.notna(row["person_response"]) and str(row["person_response"]).strip() != "":
+
+                    # 保存済みの対応後の様子を取り出す
+                    response_text = str(row["person_response"]).strip()
+
+                    # 他職員の記録だけ個人情報をマスキングする
+                    if not is_my_record:
+                        response_text = mask_direct_identifiers(response_text)
+                        response_text = mask_named_entities(response_text)
+
+                    # 加工後の文章を画面に表示する
                     st.write(
                         "対応後の様子：",
-                        str(row["person_response"]).strip()
+                        response_text
                     )
 
-                if pd.notna(row["mental_load"]):
+                if is_my_record and pd.notna(row["mental_load"]):
                     mental_load_text_map = {
                         1: "ほとんど負担はない",
                         2: "少し負担がある",
@@ -947,14 +982,15 @@ if st.session_state["current_screen"] == "history":
                         str(row["is_success"]).strip()
                     )
 
-                if pd.notna(row["consult_need"]) and str(row["consult_need"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_need"]) and str(row["consult_need"]).strip() != "":
                     st.write(
                         "相談したいと思ったか：",
                         str(row["consult_need"]).strip()
                     )
 
                 if (
-                    pd.notna(row["consult_who"])
+                    is_my_record
+                    and pd.notna(row["consult_who"])
                     and str(row["consult_who"]).strip() != ""
                     and str(row["consult_who"]).strip() != "選択してください"
                 ):
@@ -963,13 +999,13 @@ if st.session_state["current_screen"] == "history":
                         str(row["consult_who"]).strip()
                     )
 
-                if pd.notna(row["consult_method"]) and str(row["consult_method"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_method"]) and str(row["consult_method"]).strip() != "":
                     st.write(
                         "相談しやすい方法：",
                         str(row["consult_method"]).strip()
                     )
 
-                if pd.notna(row["consult_topic"]) and str(row["consult_topic"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_topic"]) and str(row["consult_topic"]).strip() != "":
                     st.write(
                         "相談したいこと：",
                         str(row["consult_topic"]).strip()
@@ -1040,6 +1076,8 @@ def build_summary_prompt(summary_records_text):
 ・記録されていない原因、事情、感情、意図、特性を推測しないでください。
 ・病名、障害、特性、心理状態を診断または断定しないでください。
 ・支援者の対応を、正しい、間違っている、適切、不適切などと評価しないでください。
+・「対応後の様子」は、利用者について記録された観察内容として整理してください。
+・「対応結果」の「うまくいったと思う」などは記録者の自己評価です。客観的な成功・失敗として断定せず、「記録者は〜と評価しています」のように区別してください。
 ・相談や医療機関の受診が必要かどうかを判断しないでください。
 ・記録にない対応方法や助言を追加しないでください。
 ・記録に相談希望や相談したい内容が書かれていない場合、相談したいという意思や質問を新しく作らず、記録された事実の整理だけを行ってください。
@@ -1262,6 +1300,24 @@ if st.session_state["summary_requested"]:
         "created_at",
         ascending=True
     )
+
+    # AIへ渡す記録をコピーし、元のデータは変更しない
+    logs_for_ai = logs_for_ai.copy()
+
+    # 他職員が作成した記録を判定する
+    other_staff_mask = (
+        logs_for_ai["participant_id"].astype(str).str.strip()
+        != str(st.session_state["participant_id"]).strip()
+    )
+
+    # 他職員の個人的な相談情報を除外する
+    logs_for_ai.loc[
+        other_staff_mask,
+        ["consult_need", "consult_who", "consult_method", "consult_topic"]
+    ] = ""
+
+    # 他職員の心理的負担を除外する
+    logs_for_ai.loc[other_staff_mask, "mental_load"] = pd.NA
 
     if summary_log.empty:
         st.info(
