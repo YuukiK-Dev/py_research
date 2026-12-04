@@ -176,6 +176,235 @@ st.markdown(
 import pandas as pd
 from streamlit_gsheets import GSheetsConnection
 import time
+import re
+import hashlib
+import hmac
+import secrets
+import spacy
+@st.cache_resource
+def load_ginza_model():
+    # GINZAの日本語モデルを読み込んで再利用する
+    return spacy.load("ja_ginza")
+
+def hash_password(password):
+
+    # パスワードごとに異なるランダムな値を生成する
+    salt = secrets.token_bytes(16)
+
+    # パスワードを繰り返し計算してハッシュ化する
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        600000
+    )
+
+    # 保存時に必要な情報を文字列としてまとめる
+    return (
+        f"pbkdf2_sha256$600000$"
+        f"{salt.hex()}$"
+        f"{password_hash.hex()}"
+    )
+
+def verify_password(password, stored_hash):
+
+    # 保存済みのハッシュ情報を分解する
+    try:
+        algorithm, iterations, salt_hex, hash_hex = stored_hash.split("$")
+
+        # 想定している方式か確認する
+        if algorithm != "pbkdf2_sha256":
+            return False
+
+        # 保存時と同じ条件で計算する
+        calculated_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iterations)
+        )
+
+        # 入力されたパスワードが正しいか安全に比較する
+        return hmac.compare_digest(
+            calculated_hash,
+            bytes.fromhex(hash_hex)
+        )
+
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        # ハッシュ情報の形式が正しくない場合は不一致とする
+        return False
+    
+
+def mask_direct_identifiers(text):
+    # 空欄なら、そのまま返す
+    if text is None or str(text).strip() == "":
+        return ""
+
+    masked_text = str(text)
+
+    # メールアドレス
+    masked_text = re.sub(
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        "[メールアドレス]",
+        masked_text
+    )
+
+    # URL
+    masked_text = re.sub(
+        r"https?://[^\s]+|www\.[^\s]+",
+        "[URL]",
+        masked_text
+    )
+
+    # 電話番号（ハイフンあり）
+    masked_text = re.sub(
+        r"(?<!\d)0\d{1,4}-\d{1,4}-\d{3,4}(?!\d)",
+        "[電話番号]",
+        masked_text
+    )
+
+    # 電話番号（ハイフンなし）
+    masked_text = re.sub(
+        r"(?<!\d)0\d{9,10}(?!\d)",
+        "[電話番号]",
+        masked_text
+    )
+
+    # 郵便番号
+    masked_text = re.sub(
+        r"〒?\s*\d{3}-\d{4}",
+        "[郵便番号]",
+        masked_text
+    )
+
+    # IDなど
+    masked_text = re.sub(
+        r"(?:ユーザーID|会員ID|学籍番号|社員番号|ID|id)"
+        r"\s*[:：]?\s*[A-Za-z0-9_-]{4,}",
+        "[ID]",
+        masked_text
+    )
+
+    return masked_text
+
+
+
+def mask_named_entities(text):
+
+    # 空欄なら解析せずに終了する
+    if text is None or str(text).strip() == "":
+        return ""
+
+    source_text = str(text)
+
+    # GiNZAで文章を解析する
+    nlp = load_ginza_model()
+    doc = nlp(source_text)
+
+    # 置き換える文字の位置を保存する
+    replacements = []
+
+    # GiNZAの判定結果と置換後の文字を対応させる
+    entity_map = {
+        "Person": "[人名]",
+        "Province": "[地域]",
+        "City": "[地域]",
+        "County": "[地域]",
+        "School": "[学校・施設]",
+        "Company": "[会社]",
+        "Corporation_Other": "[施設・組織]",
+    }
+
+    # 検出した情報の位置を記録する
+    for ent in doc.ents:
+        if ent.label_ in entity_map:
+            replacements.append(
+                (
+                    ent.start_char,
+                    ent.end_char,
+                    entity_map[ent.label_]
+                )
+            )
+
+    # 学校名の検出漏れを補助する
+    school_suffixes = {
+        "小学校",
+        "中学校",
+        "高等学校",
+        "高校",
+        "大学",
+        "専門学校",
+        "支援学校",
+    }
+
+    for token in doc:
+        if token.text in school_suffixes:
+            start_token = token
+
+            # 学校名の直前にある最大2語を確認する
+            for offset in [1, 2]:
+                previous_index = token.i - offset
+
+                if previous_index < 0:
+                    break
+
+                previous_token = doc[previous_index]
+
+                if previous_token.pos_ in {"PROPN", "NOUN"}:
+                    start_token = previous_token
+                else:
+                    break
+
+            replacements.append(
+                (
+                    start_token.idx,
+                    token.idx + len(token.text),
+                    "[学校・施設]"
+                )
+            )
+
+    # 重複する検出範囲は広い方を優先する
+    sorted_replacements = sorted(
+        replacements,
+        key=lambda x: (
+            -(x[1] - x[0]),
+            x[0]
+        )
+    )
+
+    non_overlapping_replacements = []
+
+    for replacement in sorted_replacements:
+        start, end, label = replacement
+
+        has_overlap = any(
+            not (
+                end <= existing_start
+                or start >= existing_end
+            )
+            for existing_start, existing_end, _ in non_overlapping_replacements
+        )
+
+        if not has_overlap:
+            non_overlapping_replacements.append(replacement)
+
+    # 文字位置がずれないよう後ろから置換する
+    masked_text = source_text
+
+    for start, end, replacement in sorted(
+        non_overlapping_replacements,
+        key=lambda x: x[0],
+        reverse=True
+    ):
+        masked_text = (
+            masked_text[:start]
+            + replacement
+            + masked_text[end:]
+        )
+
+    return masked_text
+
+
 SHOW_AI_DEBUG = False
 
 # 基本の対応例を画面に表示するかどうかを切り替える設定
@@ -198,7 +427,11 @@ if "is_logged_in" not in st.session_state:
 
 # ログインしたIDを覚えておく箱を用意する
 if "participant_id" not in st.session_state:
-    st.session_state["participant_id"] = ""
+    st.session_state["participant_id"] = "選択してください"
+
+# 支援対象者IDを覚えておく箱を用意する
+if "service_user_id" not in st.session_state:
+    st.session_state["service_user_id"] = ""
 
 # 支援場面の場所を覚えておく箱
 if "location" not in st.session_state:
@@ -329,6 +562,11 @@ if not st.session_state["is_logged_in"]:
 # ------------------------------
 conn = st.connection("gsheets", type=GSheetsConnection)
 
+# 職員ごとの支援対象者IDを管理するシートを読み込む
+access_df = conn.read(worksheet="staff_user_access", ttl=0)
+
+
+
 # ------------------------------
 # ------------------------------
 # users シートを読む
@@ -343,11 +581,16 @@ if not st.session_state["is_logged_in"]:
         users_df = st.session_state["users_df"]
 
                   
-    except Exception:
+    
+    except Exception as e:
+        # 読み込みに失敗した原因を調べる
+        st.error(f"エラーの種類：{type(e).__name__}")
+
         # 読み込みに失敗したら、ここで止める
         st.error("Google Sheets の読み込みに失敗しました")
         st.error("secrets.toml や シート名 users を確認してください")
         st.stop()
+
 
 
 # ------------------------------
@@ -362,7 +605,7 @@ if not st.session_state["is_logged_in"]:
     passcode = st.text_input(
         "配付されたパスワード",
         type="password",
-        max_chars=4
+        max_chars=64
     )
 
     input_id = str(participant_id).strip()
@@ -402,24 +645,40 @@ if not st.session_state["is_logged_in"]:
         # 空白も消しておく
         # --------------------------
         users_df["participant_id"] = users_df["participant_id"].astype(str).str.strip()
-        # usersシートのパスワードを文字列としてそろえる
-        # 空欄の場合は数値変換せず、そのまま空欄として扱う
+        # パスワードを文字列として読み込む
+        # 従来の数値型パスワードも扱えるようにする
         users_df["passcode"] = users_df["passcode"].apply(
             lambda x: (
-                str(int(float(x))).strip()
-                if pd.notna(x) and str(x).strip() != ""
-                else ""
+                ""
+                if pd.isna(x)
+                else str(int(x))
+                if isinstance(x, (int, float)) and float(x).is_integer()
+                else str(x).strip()
             )
         )
-
-        # --------------------------
-        # 入力した participant_id と passcode の両方が一致する行を探す
-        # 一致する行が1つでもあればログイン成功
-        # --------------------------
-        matched_user = users_df[
-            (users_df["participant_id"] == input_id) &
-            (users_df["passcode"] == input_pass)
+        
+        # 入力されたIDに一致する職員を探す
+        id_matched_users = users_df[
+            users_df["participant_id"] == input_id
         ]
+
+        # 保存形式に応じてパスワードを確認する
+        def check_login_password(saved_password):
+
+            # ハッシュ化済みなら安全な照合関数を使う
+            if saved_password.startswith("pbkdf2_sha256$"):
+                return verify_password(input_pass, saved_password)
+
+            # 従来方式のパスワードは拒否する
+            return False
+
+        # IDとパスワードの両方が一致する職員だけを取得する
+        matched_user = id_matched_users[
+            id_matched_users["passcode"].apply(check_login_password)
+        ]
+
+           
+
 
         if not matched_user.empty:
             # st.success("ログイン成功")
@@ -452,10 +711,16 @@ if not st.session_state["is_logged_in"]:
         else:
             st.error("ID または パスワード が違います")
 
-#ログインしていない場合は、ここで止める
+# ログインしていない場合は、ここで止める
 if not st.session_state["is_logged_in"]:
     st.info("配布されたIDとパスワードを入力して、ログインしてください")
     st.stop()
+
+# ログイン職員に許可された支援対象者だけを取り出す
+my_access_df = access_df[
+    access_df["participant_id"].astype(str).str.strip()
+    == st.session_state["participant_id"]
+]
 
 # ------------------------------
 # ログイン後のホーム画面
@@ -593,24 +858,60 @@ if st.session_state["current_screen"] == "history":
     st.title("AI支援ナビ")
     st.subheader("📚 過去の記録")
 
+    # 過去記録を参照する支援対象者を選択する
+    history_service_user_id = st.selectbox(
+        "📚 過去記録を確認する支援対象者を選んでください",
+        ["選択してください"]
+        + my_access_df["service_user_id"].dropna().astype(str).str.strip().unique().tolist(),
+        key="history_service_user_id"
+    )
+
+    # 支援対象者が未選択の場合は、過去記録を表示しない
+    if history_service_user_id == "選択してください":
+        st.info("支援対象者を選択すると、過去の記録を確認できます")
+        
+
+        # 支援対象者を選ばなくてもホーム画面へ戻れるようにする
+        if st.button("⬅️ ホーム画面へ戻る",use_container_width=True):
+            st.session_state["current_screen"] = "home"
+            st.rerun()
+
+        st.stop()
+
+    # ログイン職員に閲覧権限があるか確認する
+    allowed_user_ids = (
+        my_access_df["service_user_id"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .tolist()
+    )
+
+    # 担当外の利用者の記録は表示しない
+    if history_service_user_id not in allowed_user_ids:
+        st.error("この支援対象者の記録を閲覧する権限がありません")
+        st.stop()
+
     # staff_logシートから記録を読み込む
     history_log = conn.read(
-        worksheet="staff_log",
+        worksheet="staff_log_test",
         ttl=0
     )
 
     history_log = pd.DataFrame(history_log)
 
     #ログインしている職員の記録だけを取り出す
-    history_log["participant_id"] = (
-        history_log["participant_id"]
+    history_log["service_user_id"] = (
+        history_log["service_user_id"]
+        .fillna("")
         .astype(str)
         .str.strip()
     )
 
+    # 選択した支援対象者の記録だけを取り出す
     history_log = history_log[
-        history_log["participant_id"]
-        == st.session_state["participant_id"]
+        history_log["service_user_id"]
+        == history_service_user_id
     ]
 
     # 困りごとで記録を絞り込む
@@ -662,6 +963,12 @@ if st.session_state["current_screen"] == "history":
         # 保存した記録を1件ずつ表示する
         for _, row in history_log.iterrows():
 
+            # この記録を書いた職員が、現在ログインしている職員か確認する
+            is_my_record = (
+                str(row["participant_id"]).strip()
+                == str(st.session_state["participant_id"]).strip()
+    )
+
             record_title = (
                 f"{row['created_at']} | "
                 f"{row['location']} | "
@@ -673,22 +980,51 @@ if st.session_state["current_screen"] == "history":
                 st.write("支援場面の時期：", row["event_timing"])
 
                 if pd.notna(row["situation_detail"]) and str(row["situation_detail"]).strip() != "":
+
+                    # 保存済みの文章を取り出す
+                    situation_text = str(row["situation_detail"]).strip()
+
+                    # 他職員の記録だけ個人情報をマスキングする
+                    if not is_my_record:
+                        situation_text = mask_direct_identifiers(situation_text)
+                        situation_text = mask_named_entities(situation_text)
+
+                    # 加工後の文章を画面に表示する
                     st.write(
                         "そのとき何が起きたか：",
-                        str(row["situation_detail"]).strip()
+                        situation_text
                     )
 
                 st.write("利用者の状態：", row["seen_status"])
 
-                st.write("対応内容：", row["action"])
+                # 保存済みの対応内容を取り出す
+                action_text = str(row["action"]) if pd.notna(row["action"]) else ""
+
+                # 他職員の記録だけ個人情報をマスキングする
+                if not is_my_record:
+                    action_text = mask_direct_identifiers(action_text)
+                    action_text = mask_named_entities(action_text)
+
+                # 加工後の対応内容を表示する
+                st.write("対応内容：", action_text)
 
                 if pd.notna(row["person_response"]) and str(row["person_response"]).strip() != "":
+
+                    # 保存済みの対応後の様子を取り出す
+                    response_text = str(row["person_response"]).strip()
+
+                    # 他職員の記録だけ個人情報をマスキングする
+                    if not is_my_record:
+                        response_text = mask_direct_identifiers(response_text)
+                        response_text = mask_named_entities(response_text)
+
+                    # 加工後の文章を画面に表示する
                     st.write(
                         "対応後の様子：",
-                        str(row["person_response"]).strip()
+                        response_text
                     )
 
-                if pd.notna(row["mental_load"]):
+                if is_my_record and pd.notna(row["mental_load"]):
                     mental_load_text_map = {
                         1: "ほとんど負担はない",
                         2: "少し負担がある",
@@ -713,14 +1049,15 @@ if st.session_state["current_screen"] == "history":
                         str(row["is_success"]).strip()
                     )
 
-                if pd.notna(row["consult_need"]) and str(row["consult_need"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_need"]) and str(row["consult_need"]).strip() != "":
                     st.write(
                         "相談したいと思ったか：",
                         str(row["consult_need"]).strip()
                     )
 
                 if (
-                    pd.notna(row["consult_who"])
+                    is_my_record
+                    and pd.notna(row["consult_who"])
                     and str(row["consult_who"]).strip() != ""
                     and str(row["consult_who"]).strip() != "選択してください"
                 ):
@@ -729,13 +1066,13 @@ if st.session_state["current_screen"] == "history":
                         str(row["consult_who"]).strip()
                     )
 
-                if pd.notna(row["consult_method"]) and str(row["consult_method"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_method"]) and str(row["consult_method"]).strip() != "":
                     st.write(
                         "相談しやすい方法：",
                         str(row["consult_method"]).strip()
                     )
 
-                if pd.notna(row["consult_topic"]) and str(row["consult_topic"]).strip() != "":
+                if is_my_record and pd.notna(row["consult_topic"]) and str(row["consult_topic"]).strip() != "":
                     st.write(
                         "相談したいこと：",
                         str(row["consult_topic"]).strip()
@@ -806,8 +1143,11 @@ def build_summary_prompt(summary_records_text):
 ・記録されていない原因、事情、感情、意図、特性を推測しないでください。
 ・病名、障害、特性、心理状態を診断または断定しないでください。
 ・支援者の対応を、正しい、間違っている、適切、不適切などと評価しないでください。
+・「対応後の様子」は、利用者について記録された観察内容として整理してください。
+・「対応結果」の「うまくいったと思う」などは記録者の自己評価です。客観的な成功・失敗として断定せず、「記録者は〜と評価しています」のように区別してください。
 ・相談や医療機関の受診が必要かどうかを判断しないでください。
 ・記録にない対応方法や助言を追加しないでください。
+・記録に相談希望や相談したい内容が書かれていない場合、相談したいという意思や質問を新しく作らず、記録された事実の整理だけを行ってください。
 ・情報がない内容は、推測で補わないでください。
 ・1件だけの出来事を、繰り返し起きている傾向として表現しないでください。
 ・記録内の「今日」「昨日」「現在」などの表現は、その記録の「記録日時」を基準に解釈してください。相談メモを作成している現在の日付を基準にしないでください。
@@ -829,10 +1169,9 @@ def build_summary_prompt(summary_records_text):
 【そのまま使える相談文】
 ・今回の記録をもとに、相談相手へそのまま読んだり、メールやチャットで送ったりできる文章を作成してください。
 ・3〜5文程度の簡潔で自然な文章にしてください。
-・「何が起きたか」「どのように対応したか」「対応後どうだったか」「何について相談したいか」が伝わるようにしてください。
-・相談相手に失礼のない、職場で使いやすい丁寧な文章にしてください。
+・「何が起きたか」「どのように対応したか」「対応後どうだったか」を記録の範囲で整理し、「何について相談したいか」は記録にある場合だけ含めてください。
 ・記録にない原因や事情は推測しないでください。
-・最後は、職員が確認したいことや相談したいことが明確に伝わる文で締めてください。
+・相談したい内容が記録されている場合は、その内容が明確に伝わる文で締めてください。記録されていない場合は、相談意図を補わず、事実の整理で締めてください。
 
 【相談したい相手・方法】
 ・相談したい相手や相談しやすい方法が記録されている場合だけ、簡潔に整理してください。
@@ -896,30 +1235,34 @@ if st.session_state["summary_requested"]:
 
     #supporter_logシートを読み込む
     summary_log = conn.read(
-        worksheet="staff_log",
+        worksheet="staff_log_test",
         ttl=0
     )
     
     #読み込んだデータをDataFrameにそろえる
     summary_log = pd.DataFrame(summary_log)
 
-    #participant_idを文字としてそろえ、前後の空白を消す
-    summary_log["participant_id"] = (
-        summary_log["participant_id"]
+    # 支援対象者IDを文字列にそろえる
+    summary_log["service_user_id"] = (
+        summary_log["service_user_id"]
+        .fillna("")
         .astype(str)
         .str.strip()
     )
 
-    #この方への記録だけに絞る
-    summary_log = summary_log[
-        summary_log["participant_id"]
-        == st.session_state["participant_id"]
-    ]
-
-    summary_log = summary_log.sort_values(
-        "created_at",
-        ascending=False
+    # ログイン職員が閲覧できる支援対象IDを取得する
+    summary_allowed_user_ids =(
+        my_access_df["service_user_id"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .tolist()
     )
+
+    # 閲覧権限がある支援対象者の記録だけを取得する
+    summary_log = summary_log[
+        summary_log["service_user_id"].isin(summary_allowed_user_ids)
+    ]
 
     #相談メモに使う記録を選ぶ
     if summary_log.empty:
@@ -937,6 +1280,8 @@ if st.session_state["summary_requested"]:
         candidate_logs["record_label"] = candidate_logs.apply(
             lambda row: (
                 f"{row['created_at']} |"
+                f"記録者:{row['participant_id']} |"
+                f"支援対象者:{row['service_user_id']} |"                    
                 f"{row['location']} |"
                 f"{row['support_category']} |"
                 f"ID:{row['record_id'][-6:]} |"
@@ -1023,6 +1368,24 @@ if st.session_state["summary_requested"]:
         ascending=True
     )
 
+    # AIへ渡す記録をコピーし、元のデータは変更しない
+    logs_for_ai = logs_for_ai.copy()
+
+    # 他職員が作成した記録を判定する
+    other_staff_mask = (
+        logs_for_ai["participant_id"].astype(str).str.strip()
+        != str(st.session_state["participant_id"]).strip()
+    )
+
+    # 他職員の個人的な相談情報を除外する
+    logs_for_ai.loc[
+        other_staff_mask,
+        ["consult_need", "consult_who", "consult_method", "consult_topic"]
+    ] = ""
+
+    # 他職員の心理的負担を除外する
+    logs_for_ai.loc[other_staff_mask, "mental_load"] = pd.NA
+
     if summary_log.empty:
         st.info(
             "相談メモに使える記録は、まだ保存されていません。"
@@ -1056,7 +1419,6 @@ if st.session_state["summary_requested"]:
                     # 1件分の基本情報を、1行ずつリストに入れる
             record_lines = [
                 f"【記録{record_number}】",
-                f"記録日時：{row['created_at']}",
                 f"支援場面の時期：{row['event_timing']}",
                 f"利用者の状態：{row['seen_status']}",
                 f"困りごと：{row['support_category']}",
@@ -1163,10 +1525,36 @@ if st.session_state["summary_requested"]:
         # 5件分の記録を、空行を入れて1つの文章につなぐ
         summary_records_text = "\n\n".join(records_for_prompt)
 
+        # 直接識別子を除去してからGINZAで一般化する
+        masked_summary_text = mask_direct_identifiers(summary_records_text)
+        masked_summary_text = mask_named_entities(masked_summary_text)
+
+
+
+
+
+        # AIに送る文章を職員が確認・修正できるようにする
+        with st.expander("🔒 AI送信前の記録を確認する"):
+            masked_summary_text = st.text_area(
+                "個人名や施設名などがあれば削除・修正してください",
+                value=masked_summary_text,
+                height=300
+            )
+
+        # AIへ送る文章を職員が確認したか記録する
+        summary_checked = st.checkbox(
+            "AIに送る文章を確認し、個人を特定できる情報がないことを確認しました"
+        )
+            
+
         #安全ルールと支援記録を組み合わせる
         summary_prompt = build_summary_prompt(
-            summary_records_text
+            masked_summary_text
         )
+
+        # 開発用 : AIへ渡す最終的な文章を確認する
+        with st.expander("🔍 開発用：AI送信内容を確認する"):
+            st.text(summary_prompt)
 
                 # 要約がまだ作成されていない場合だけ、
         # 相談用要約の作成ボタンを表示する
@@ -1175,7 +1563,14 @@ if st.session_state["summary_requested"]:
             if st.button(
                 "🤖 相談メモを作成する",
                 use_container_width=True
+
+            
             ):
+                # AI送信前の確認が済んでいなければ、処理を停止する
+                if not summary_checked:
+                    st.error("AIに送る文章を確認し、チェックを入れてください")
+                    st.stop()
+
                 # 前回のエラー内容を空にする
                 st.session_state["summary_error_message"] = ""
 
@@ -1526,6 +1921,14 @@ if not (
 
            st.markdown(
                f"👤 記録者の立場：**{supporter}**"
+           )
+
+           # 今回の支援対象者を選択する
+           st.selectbox(
+               "[必須] 支援対象者を選んでください",
+               ["選択してください"]
+               + my_access_df["service_user_id"].dropna().astype(str).str.strip().unique().tolist(),
+               key="service_user_id"
            )
 
                 
@@ -2218,13 +2621,38 @@ if st.session_state["current_screen"] == "hint":
                         ):
                             st.session_state["past_log_view"] = "failure"
 
-                        past_log = conn.read(worksheet="staff_log", ttl=0)
+                        # 試用段階ではテスト用の記録シートを参照する
+                        past_log = conn.read(worksheet="staff_log_test", ttl=0)
                         past_log = pd.DataFrame(past_log)
 
                         past_log["participant_id"] = past_log["participant_id"].astype(str).str.strip()
                         past_log["seen_status"] = past_log["seen_status"].astype(str).str.strip()
                         past_log["support_category"] = past_log["support_category"].astype(str).str.strip()
                         past_log["is_success"] = past_log["is_success"].astype(str).str.strip()
+
+                        # 支援対象者IDを比較できる文字列にそろえる
+                        past_log["service_user_id"] = (
+                            past_log["service_user_id"]
+                            .fillna("")
+                            .astype(str)
+                            .str.strip()
+                        )
+
+                        # ログイン職員が閲覧できる支援対象者IDを取得する
+                        hint_allowed_user_ids = (
+                            my_access_df["service_user_id"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                            .tolist()
+                        )
+
+                        # 閲覧権限のある支援対象者の記録だけを残す
+                        past_log = past_log[
+                            past_log["service_user_id"].isin(hint_allowed_user_ids)
+                        ]
+
+
 
                         past_log = past_log[past_log["participant_id"] == st.session_state["participant_id"]]
                         past_log = past_log[past_log["seen_status"] == status]
@@ -2583,7 +3011,7 @@ if support_category == "選択してください":
         ]
     )
 
-    st.session_state["support_category"] = support_category
+
 
 
 # --- ここから 保存ボタン（まだSheetsには保存しない） ---
@@ -2657,11 +3085,30 @@ with st.container(border=True, key="step7_card"):
             st.error("対応内容を入力してください.実際の対応、または自分ならどう対応するかを書いてください")
             st.stop()
 
+        # 支援退所者が未選択の場合は保存しない
+        if st.session_state["service_user_id"] == "選択してください":
+            st.error("支援対象者を選択してください")
+            st.stop()
+
+        # ログイン職員が担当できる支援対象者IDを取得する
+        save_allowed_user_ids = (
+            my_access_df["service_user_id"]
+            .dropna()
+            .astype(str)
+            .str.strip()
+            .tolist()
+        )
+
+        # 担当外の支援対象者については記録を保存させない
+        if st.session_state["service_user_id"] not in save_allowed_user_ids:
+            st.error("この支援対象者の記録を保存する権限がありません")
+            st.stop()
+
         # 今の時間を作る
         now = pd.Timestamp.now(tz="Asia/Tokyo").strftime("%Y-%m-%d %H:%M:%S")
 
         # 既存データを読み込み
-        old_data = conn.read(worksheet="staff_log", ttl=0)
+        old_data = conn.read(worksheet="staff_log_test", ttl=0)
 
         #1件ごとの記録IDを作る
         record_id = "R" + str(pd.Timestamp.now().timestamp()).replace(".","")
@@ -2684,6 +3131,7 @@ with st.container(border=True, key="step7_card"):
             "record_id": record_id,
             "created_at": now,
             "participant_id": st.session_state["participant_id"],
+            "service_user_id": st.session_state["service_user_id"],
             "supporter": supporter,
             "seen_status": status,
             "event_timing": event_timing,
@@ -2712,7 +3160,7 @@ with st.container(border=True, key="step7_card"):
         df = pd.concat([old_data, new_data],ignore_index=True)
 
         # Sheetsに書き込み
-        conn.update(worksheet="staff_log",data=df)
+        conn.update(worksheet="staff_log_test",data=df)
 
         st.session_state["record_saved"] = True
         st.rerun()
