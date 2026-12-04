@@ -177,12 +177,63 @@ import pandas as pd
 from streamlit_gsheets import GSheetsConnection
 import time
 import re
+import hashlib
+import hmac
+import secrets
 import spacy
 @st.cache_resource
 def load_ginza_model():
     # GINZAの日本語モデルを読み込んで再利用する
     return spacy.load("ja_ginza")
 
+def hash_password(password):
+
+    # パスワードごとに異なるランダムな値を生成する
+    salt = secrets.token_bytes(16)
+
+    # パスワードを繰り返し計算してハッシュ化する
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        600000
+    )
+
+    # 保存時に必要な情報を文字列としてまとめる
+    return (
+        f"pbkdf2_sha256$600000$"
+        f"{salt.hex()}$"
+        f"{password_hash.hex()}"
+    )
+
+def verify_password(password, stored_hash):
+
+    # 保存済みのハッシュ情報を分解する
+    try:
+        algorithm, iterations, salt_hex, hash_hex = stored_hash.split("$")
+
+        # 想定している方式か確認する
+        if algorithm != "pbkdf2_sha256":
+            return False
+
+        # 保存時と同じ条件で計算する
+        calculated_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iterations)
+        )
+
+        # 入力されたパスワードが正しいか安全に比較する
+        return hmac.compare_digest(
+            calculated_hash,
+            bytes.fromhex(hash_hex)
+        )
+
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        # ハッシュ情報の形式が正しくない場合は不一致とする
+        return False
+    
 
 def mask_direct_identifiers(text):
     # 空欄なら、そのまま返す
@@ -554,7 +605,7 @@ if not st.session_state["is_logged_in"]:
     passcode = st.text_input(
         "配付されたパスワード",
         type="password",
-        max_chars=4
+        max_chars=64
     )
 
     input_id = str(participant_id).strip()
@@ -594,24 +645,40 @@ if not st.session_state["is_logged_in"]:
         # 空白も消しておく
         # --------------------------
         users_df["participant_id"] = users_df["participant_id"].astype(str).str.strip()
-        # usersシートのパスワードを文字列としてそろえる
-        # 空欄の場合は数値変換せず、そのまま空欄として扱う
+        # パスワードを文字列として読み込む
+        # 従来の数値型パスワードも扱えるようにする
         users_df["passcode"] = users_df["passcode"].apply(
             lambda x: (
-                str(int(float(x))).strip()
-                if pd.notna(x) and str(x).strip() != ""
-                else ""
+                ""
+                if pd.isna(x)
+                else str(int(x))
+                if isinstance(x, (int, float)) and float(x).is_integer()
+                else str(x).strip()
             )
         )
-
-        # --------------------------
-        # 入力した participant_id と passcode の両方が一致する行を探す
-        # 一致する行が1つでもあればログイン成功
-        # --------------------------
-        matched_user = users_df[
-            (users_df["participant_id"] == input_id) &
-            (users_df["passcode"] == input_pass)
+        
+        # 入力されたIDに一致する職員を探す
+        id_matched_users = users_df[
+            users_df["participant_id"] == input_id
         ]
+
+        # 保存形式に応じてパスワードを確認する
+        def check_login_password(saved_password):
+
+            # ハッシュ化済みなら安全な照合関数を使う
+            if saved_password.startswith("pbkdf2_sha256$"):
+                return verify_password(input_pass, saved_password)
+
+            # 従来方式のパスワードは拒否する
+            return False
+
+        # IDとパスワードの両方が一致する職員だけを取得する
+        matched_user = id_matched_users[
+            id_matched_users["passcode"].apply(check_login_password)
+        ]
+
+           
+
 
         if not matched_user.empty:
             # st.success("ログイン成功")
