@@ -2966,7 +2966,8 @@ with st.container(border=True, key="step5_card"):
                     "匿名で相談できる方法",
                     "AIで相談内容を整理してから相談",
                     "その他"
-                ]
+                ],
+                placeholder="相談方法を選択してください"
             )
 
             st.caption(
