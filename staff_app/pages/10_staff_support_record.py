@@ -563,7 +563,7 @@ if not st.session_state["is_logged_in"]:
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 # 職員ごとの支援対象者IDを管理するシートを読み込む
-access_df = conn.read(worksheet="staff_user_access", ttl=0)
+access_df = conn.read(worksheet="staff_user_access", ttl=120)
 
 
 
@@ -895,7 +895,7 @@ if st.session_state["current_screen"] == "history":
     # staff_logシートから記録を読み込む
     history_log = conn.read(
         worksheet="staff_log_test",
-        ttl=0
+        ttl=30
     )
 
     history_log = pd.DataFrame(history_log)
@@ -1236,7 +1236,7 @@ if st.session_state["summary_requested"]:
     #supporter_logシートを読み込む
     summary_log = conn.read(
         worksheet="staff_log_test",
-        ttl=0
+        ttl=30
     )
     
     #読み込んだデータをDataFrameにそろえる
@@ -2622,7 +2622,7 @@ if st.session_state["current_screen"] == "hint":
                             st.session_state["past_log_view"] = "failure"
 
                         # 試用段階ではテスト用の記録シートを参照する
-                        past_log = conn.read(worksheet="staff_log_test", ttl=0)
+                        past_log = conn.read(worksheet="staff_log_test", ttl=30)
                         past_log = pd.DataFrame(past_log)
 
                         past_log["participant_id"] = past_log["participant_id"].astype(str).str.strip()
