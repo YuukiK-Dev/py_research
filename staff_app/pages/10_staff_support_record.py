@@ -699,6 +699,8 @@ if not st.session_state["is_logged_in"]:
             st.session_state["condition"] = str(condition).strip()
 
             #必要な情報を取得で来てから、ログイン成功状態ににする
+            st.session_state["account_role"] = str(matched_user.iloc[0]["account_role"]).strip()
+            st.session_state["facility_id"] = str(matched_user.iloc[0]["facility_id"]).strip()
             st.session_state["participant_id"] = input_id
             st.session_state["start_time"] = time.time()
             st.session_state["is_logged_in"] = True
